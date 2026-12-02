@@ -7,8 +7,10 @@ package command
 
 import (
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/opentofu/opentofu/internal/configs/configschema"
 	"github.com/opentofu/opentofu/internal/providers"
 	"github.com/opentofu/opentofu/internal/terminal"
+	"github.com/opentofu/opentofu/internal/tfdiags"
 )
 
 func TestTest(t *testing.T) {
@@ -1431,6 +1434,11 @@ func TestTest_MockProviderValidation(t *testing.T) {
 	t.Chdir(td)
 
 	provider := testing_command.NewProvider(nil)
+	// Because this test is using a mocked provider, the provider will return
+	// an error if its internal ConfigureProviderCalled flag is false. So,
+	// we are setting it to true here, as that configuration isn't what we're
+	// testing.
+	provider.Provider.ConfigureProviderCalled = true
 	providerSource, closePS := newMockProviderSource(t, map[string][]string{
 		"test": {"1.0.0"},
 	})
@@ -1501,6 +1509,11 @@ func TestTest_MockProviderValidationForEach(t *testing.T) {
 	t.Chdir(td)
 
 	provider := testing_command.NewProvider(nil)
+	// Because this test is using a mocked provider, the provider will return
+	// an error if its internal ConfigureProviderCalled flag is false. So,
+	// we are setting it to true here, as that configuration isn't what we're
+	// testing.
+	provider.Provider.ConfigureProviderCalled = true
 	providerSource, closePS := newMockProviderSource(t, map[string][]string{
 		"test": {"1.0.0"},
 	})
@@ -1705,5 +1718,63 @@ func TestTest_InstanceOverride(t *testing.T) {
 				t.Errorf("should have deleted all resources on completion but left %v\n", provider.ResourceString())
 			}
 		})
+	}
+}
+
+func TestTest_CleanupDestroyError(t *testing.T) {
+	td := t.TempDir()
+	if err := os.WriteFile(filepath.Join(td, "main.tf"), []byte(`resource "test_resource" "foo" {
+  value = "bar"
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(td, "main.tftest.hcl"), []byte(`run "create" {}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(td)
+
+	provider := testing_command.NewProvider(nil)
+	provider.Provider.ApplyResourceChangeFn = func(req providers.ApplyResourceChangeRequest) providers.ApplyResourceChangeResponse {
+		if req.PlannedState.IsNull() {
+			return providers.ApplyResourceChangeResponse{
+				Diagnostics: tfdiags.Diagnostics{
+					tfdiags.Sourceless(tfdiags.Error, "destroy failed", "simulated destroy failure"),
+				},
+			}
+		}
+		return provider.ApplyResourceChange(req)
+	}
+
+	view, done := testView(t)
+	meta := Meta{
+		WorkingDir:       workdir.NewDir("."),
+		testingOverrides: metaOverridesForProvider(provider.Provider),
+		View:             view,
+	}
+
+	code := RunCommander(t, TestCommander(), meta, []string{"-no-color"})
+	output := done(t)
+
+	if code != 1 {
+		t.Errorf("expected status code 1 when cleanup destroy fails, got %d\nstdout:\n%s\nstderr:\n%s", code, output.Stdout(), output.Stderr())
+	}
+	if strings.Contains(output.Stdout(), "Success!") {
+		t.Errorf("did not expect Success! in stdout when cleanup destroy fails:\n%s", output.Stdout())
+	}
+	if !strings.Contains(output.Stdout(), "Failure! 1 passed, 0 failed.") {
+		t.Errorf("expected Failure! 1 passed, 0 failed. in stdout, got:\n%s", output.Stdout())
+	}
+	if !strings.Contains(output.Stderr(), "OpenTofu encountered an error destroying resources") || !strings.Contains(output.Stderr(), "simulated destroy failure") {
+		t.Errorf("expected cleanup destroy error in stderr, got:\n%s", output.Stderr())
+	}
+	if _, err := os.Stat(filepath.Join(td, "errored_test.tfstate")); err != nil {
+		t.Errorf("expected errored_test.tfstate to be written: %v", err)
+	}
+	// Trigger garbage collection to ensure that all open file handles on
+	// errored_test.tfstate are closed before TempDir cleanup on Windows.
+	if runtime.GOOS == "windows" {
+		runtime.GC()
 	}
 }
